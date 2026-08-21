@@ -9,6 +9,8 @@ Restart=on-failure
 RestartSec=10s
 Type=idle
 ExecStart=/usr/sbin/arpproxy
+WorkingDirectory=/tmp/
+LimitCORE=infinity
 
 [Install]
 WantedBy=multi-user.target
