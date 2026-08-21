@@ -48,6 +48,7 @@ void InitRecvState(RecvState *s) {
     .sll_protocol = htons(ETH_P_ARP),
   };
   memcpy(&(s->device_sockaddr), &device_sockaddr, sizeof device_sockaddr);
+  memset(&(s->router), 0, sizeof s->router);
 }
 
 int RecvStateIsValid(const RecvState *s) {
@@ -65,6 +66,7 @@ void FreeRecvState(RecvState *s) {
     free(s->other_interfaces[i]);
     s->other_interfaces[i] = NULL;
   }
+  InitRecvState(s);
 }
 
 // Scan all the adapters to find a NIC to use.  The name of all
