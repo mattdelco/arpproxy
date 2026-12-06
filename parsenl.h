@@ -28,17 +28,13 @@
 
 // Sends a message to netlink to request routes.  We'll use
 // the response (processed by CheckCanIgnore()) to determine
-// the default gateway.
-void SendRouteQuery(const RecvState *state, int nl);
+// the default gateway. Returns 0 on success.
+int SendRouteQuery(int nl);
 
 // This function checks if a received rtnetlink message can be ignored (e.g.,
 // hourly DHCP renews can trigger a new message).
 // If we get a route message for the current NIC interface then 'state' will
 // be updated with the IP address of that interface's default gateway.
-//
-// This probably needs to be adjusted for multi-homed systems, e.g., by also
-// keeping track of the interfaces we're aware of but ignoring in favor of
-// the one we're using.
-int CheckCanIgnore(const RecvState *state, struct nlmsghdr *msg, ssize_t len);
+int CheckCanIgnore(RecvState *state, struct nlmsghdr *msg, ssize_t len);
 
 #endif

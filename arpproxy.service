@@ -1,16 +1,21 @@
+# 
+
 [Unit]
 Description=Arp proxy service
-After=multi-user.target
+After=network.target
 StartLimitIntervalSec=600
 StartLimitBurst=5
 
 [Service]
 Restart=on-failure
 RestartSec=10s
-Type=idle
+Type=simple
 ExecStart=/usr/sbin/arpproxy
 WorkingDirectory=/tmp/
 LimitCORE=infinity
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=CAP_NET_RAW
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=multi-user.target

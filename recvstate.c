@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <net/if_arp.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,6 +50,8 @@ void InitRecvState(RecvState *s) {
   };
   memcpy(&(s->device_sockaddr), &device_sockaddr, sizeof device_sockaddr);
   memset(&(s->router), 0, sizeof s->router);
+  s->have_router = 0;
+  s->router_priority = UINT32_MAX;
 }
 
 int RecvStateIsValid(const RecvState *s) {
@@ -73,7 +76,7 @@ void FreeRecvState(RecvState *s) {
 // NICs is added to 'other_interfaces' (with count in
 // 'num_other_interfaces'), while the name of the primary NIC
 // selected is placed in 'net_interface' (and its IP address in
-// 'local_ip'. Returns 1 on error, 0 on success.
+// 'local_ip'). Returns 1 on error, 0 on success.
 static int ScanAdapters(RecvState *s) {
   struct ifaddrs *ifaces = NULL;
 
@@ -85,7 +88,7 @@ static int ScanAdapters(RecvState *s) {
   // [vs already known] NIC appears).
   int status = getifaddrs(&ifaces);
   if (status < 0) {
-    aplog("Failed to get network interfaces: %u %u\n",
+    aplog("Failed to get network interfaces: %d %u\n",
 	  status, errno);
     return 1;
   }
@@ -96,32 +99,41 @@ static int ScanAdapters(RecvState *s) {
       aplog("Interface: %s with flags 0x%x\n",
 	    iface->ifa_name, iface->ifa_flags);
     }
+    if (!iface->ifa_addr) {
+      if (debug) {
+	aplog("Skipping interface without address: %s flags 0x%x\n",
+	      iface->ifa_name, iface->ifa_flags);
+      }
+      iface = iface->ifa_next;
+      continue;
+    }
     // Skip the loopback interface.
     if (iface->ifa_flags & IFF_LOOPBACK) {
       if (debug) {
 	aplog("Skipping loopback interface: %s flags 0x%x family %d\n",
 	      iface->ifa_name, iface->ifa_flags,
-	      ((struct sockaddr_in *)iface->ifa_addr)->sin_family);
+	      iface->ifa_addr->sa_family);
       }
       iface = iface->ifa_next;
       continue;
     }
     // Skip the interface if it's not IPv4.
-    if (((struct sockaddr_in *)iface->ifa_addr)->sin_family != AF_INET) {
+    if (iface->ifa_addr->sa_family != AF_INET) {
       if (debug) {
 	// AF_PACKET=17, AF_INET6=10
 	aplog("Skipping non-ipv4 interface: %s family %u\n",
-	      iface->ifa_name,  ((struct sockaddr_in *)iface->ifa_addr)->sin_family);
+	      iface->ifa_name, iface->ifa_addr->sa_family);
       }
       iface = iface->ifa_next;
       continue;
     }
-    // Skip the interface if it's not up or doesn't have broadcast.
-    if (!(iface->ifa_flags & IFF_UP) || !(iface->ifa_flags & IFF_BROADCAST)) {
+    // Skip the interface if it's not up/running or doesn't have broadcast.
+    if (!(iface->ifa_flags & IFF_UP) || !(iface->ifa_flags & IFF_RUNNING) ||
+	!(iface->ifa_flags & IFF_BROADCAST)) {
       aplog("Interface %s with flags 0x%x family %u "
-	    "doesn't have up broadcast interface\n",
+	    "doesn't have up/running broadcast interface\n",
 	    iface->ifa_name, iface->ifa_flags,
-	    ((struct sockaddr_in *)iface->ifa_addr)->sin_family);
+	    iface->ifa_addr->sa_family);
       iface = iface->ifa_next;
       continue;
     }
@@ -140,21 +152,26 @@ static int ScanAdapters(RecvState *s) {
     
     // If we haven't already picked a NIC (or we previously picked
     // wireless and now see a wired NIC) then select this NIC for use.
-    // NOTE: in my experienced a wired USB NIC consumes more electical
-    // power than a wireless NIC.
-    if (!s->net_interface || (s->net_interface[0] == 'w' && iface->ifa_name[0] == 'e')) {
+    // NOTE: in my experience a wired USB NIC consumes more electrical
+    // power than a wireless NIC.  This check used to see if the existing
+    // interface started with 'w' but has been broadened to != 'e'.
+    if (!s->net_interface || (s->net_interface[0] != 'e' && iface->ifa_name[0] == 'e')) {
       if (debug) {
 	aplog("Considering interface: %s with flags 0x%x\n",
 	      iface->ifa_name, iface->ifa_flags);
       }
-      free(s->net_interface);
+      char *to_free = s->net_interface;
       s->net_interface = strdup(iface->ifa_name);
       if (!s->net_interface) {
 	aplog("Failed to dup interface name: %s\n", iface->ifa_name);
+	// Go back to using prior nic
+	s->net_interface = to_free;
+	to_free = NULL;
       } else {
 	// Record the IP address of the NIC.
 	memcpy(&(s->local_ip), iface->ifa_addr, sizeof s->local_ip);
       }
+      free(to_free);
     }
     iface = iface->ifa_next;
   }
@@ -166,8 +183,8 @@ static int ScanAdapters(RecvState *s) {
 int FindAdapter(RecvState *s) {
   FreeRecvState(s);
 
-  // Create a socket for receiving traffic.
-  s->recv_sock = socket(PF_PACKET, SOCK_RAW, htons(ETH_P_ARP));
+  // Create a socket for sending and receiving traffic.
+  s->recv_sock = socket(PF_PACKET, SOCK_RAW | SOCK_NONBLOCK, htons(ETH_P_ARP));
   if (s->recv_sock < 0) {
     aplog("Failed to allocate recv socket: %d\n", errno);
     return 1;
@@ -187,22 +204,18 @@ int FindAdapter(RecvState *s) {
   aplog("Using interface: %s (time is %ld)\n", s->net_interface, now);
 
   // Query the MAC address of the interface.
-
   int failed = 0;
   struct ifreq ifr = {0};
   snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", s->net_interface);
 
-  int query_sock = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
-  if (query_sock < 0) {
-    aplog("Failed to allocate query socket: %d\n", errno);
-    FreeRecvState(s);
-    return 1;
-  }
-  if (ioctl(query_sock, SIOCGIFHWADDR, &ifr) < 0) {
+  if (ioctl(s->recv_sock, SIOCGIFHWADDR, &ifr) < 0) {
     aplog("Failed to get source MAC address: %d\n", errno);
     failed = 1;
+  } else if (ifr.ifr_hwaddr.sa_family != ARPHRD_ETHER) {
+    aplog("Interface %s is not Ethernet (hwaddr family %u\n",
+	  s->net_interface, ifr.ifr_hwaddr.sa_family);
+    failed = 1;
   }
-  close(query_sock);
   if (failed) {
     FreeRecvState(s);
     return 1;
@@ -228,7 +241,17 @@ int FindAdapter(RecvState *s) {
 	  s->device_sockaddr.sll_ifindex);
   }
 
-  // Request promiscuous mode on the interface.
+  // Bind the socket to the selected interface so we don't receive duplicate
+  // ARPs from other interfaces (when multiple are active).
+  if (bind(s->recv_sock, (struct sockaddr *)&s->device_sockaddr,
+	   sizeof s->device_sockaddr) < 0) {
+    aplog("Failed to bind recv socket to %s: %d\n", s->net_interface, errno);
+    FreeRecvState(s);
+    return 1;
+  }
+
+  // Request promiscuous mode on the interface. Broadcast ARPs aren't
+  // received if this isn't used.
   struct packet_mreq request = {
     .mr_ifindex = s->device_sockaddr.sll_ifindex,
     .mr_type = PACKET_MR_PROMISC,

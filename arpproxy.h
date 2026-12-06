@@ -40,6 +40,9 @@
 extern int debug;
 extern int logfd;
 
+#ifdef __GNUC__
+__attribute__((format(printf, 1, 2)))
+#endif
 extern void aplog(const char *restrict format, ...);
 
 #endif

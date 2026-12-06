@@ -23,6 +23,7 @@
 
 #include <linux/if_packet.h>
 #include <netinet/in.h>
+#include <stdint.h>
 #include <sys/socket.h>
 
 // This is the main state for the program
@@ -45,6 +46,10 @@ typedef struct RecvState {
   struct sockaddr_ll device_sockaddr;
   // IP address of the router for the interface.
   u_int8_t router[IP_LEN];
+  // Non-zero when 'router' holds a valid default gateway.
+  int have_router;
+  // Route metric (RTA_PRIORITY) of the selected default gateway.
+  uint32_t router_priority;
 } RecvState;
 
 // Initializes 'RecvState' struct to empty state.

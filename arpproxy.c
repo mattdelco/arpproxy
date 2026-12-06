@@ -16,14 +16,18 @@
  * along with Arpproxy. If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+// #include <linux/if_arp.h>
+#include <linux/if_ether.h>
 #include <linux/rtnetlink.h>
 #include <net/if_arp.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/timerfd.h>
 #include <time.h>
@@ -42,24 +46,29 @@
 typedef struct IpTarget {
   // IP address of target to proxy for.
   u_int8_t ip[IP_LEN];
-  // Time when first request was seen.
-  time_t first_seen;
-  // Number of times we've seen a request since 'first_seen'
+  // Timestamps of the most recent ARP requests (ring buffer).
+  struct timespec seen[WAIT_COUNT];
+  // Next slot to write in 'seen'.
+  uint32_t next_seen_index;
+  // Number of valid timestamps stored in 'seen' (capped at WAIT_COUNT).
   uint32_t seen_count;
 } IpTarget;
 
 // Representation of ARP packet for IPv4 & Ethernet
-typedef struct ArpHeader {
-  uint16_t header_type;
-  uint16_t proto_type;
-  uint8_t  header_len;
-  uint8_t  proto_len;
-  uint16_t op_code;
+typedef struct __attribute__((packed)) Arp {
+  struct arphdr arp_header;
   uint8_t  sender_mac[MAC_LEN];
   uint8_t  sender_ip[IP_LEN];
   uint8_t  target_mac[MAC_LEN];
   uint8_t  target_ip[IP_LEN];
-} ArpHeader;
+} Arp;
+
+typedef struct __attribute__((packed)) EthernetFrame {
+  struct ethhdr ethernet_header;
+  Arp arp;
+  uint8_t padding[18];
+} EthernetFrame;
+static_assert(sizeof(EthernetFrame) == 60, "Ethernet frame must be at least 60 bytes");
 
 // List of machines to proxy ARP
 // NOTE: MODIFY THE FOLLOWING TO MATCH THE IP ADDRESS OF
@@ -73,7 +82,9 @@ int debug = FORCE_DEBUG;
 // File descriptor to log to (default is stdout)
 int logfd = STDOUT_FILENO;
 
-void UpdateSendBuffer(char *send_frame, RecvState *state);
+void InitSendBuffer(EthernetFrame *send_frame, RecvState *state, Arp *recv_arp, IpTarget *target);
+int ScheduleTimer(int timer);
+int TimespecWithinRange(struct timespec older, struct timespec newer, time_t max_sec);
 
 int main(int argc, char *argv[]) {
   // command-line parameter count (value of parameters irrelevant):
@@ -98,7 +109,7 @@ int main(int argc, char *argv[]) {
   }
 
   // Construct a buffer for using with netlink.
-  struct nlmsghdr buf[8192/sizeof(struct nlmsghdr)];
+  struct nlmsghdr buf[8192/sizeof(struct nlmsghdr)] = {0};
   struct iovec iov = {
     .iov_base = buf,
     .iov_len = sizeof buf,
@@ -121,11 +132,7 @@ int main(int argc, char *argv[]) {
   // Buffer we receive into.
   char recv_frame[ETH_MAXPACKET] = {0};
   uint16_t *recv_proto = (uint16_t *)&(recv_frame[MAC_LEN+MAC_LEN]);
-  ArpHeader *recv_arp = (ArpHeader *)&(recv_frame[ETH_HLEN]);
-
-  // Buffer we send from.
-  char send_frame[ETH_MAXPACKET] = {0};
-  ArpHeader *send_arp = (ArpHeader *)&(send_frame[ETH_HLEN]);
+  Arp *recv_arp = (Arp *)&(recv_frame[ETH_HLEN]);
 
   int status = 0; // used to get status of API calls.
 
@@ -138,19 +145,12 @@ int main(int argc, char *argv[]) {
     }
   }
 
-  int send_sock = -1; // socket used to send replies.
+  int exit_code = EXIT_FAILURE;
   int nl = -1; // netlink socket.
   int timer = -1; // timerfd
 
-  // Create a socket used to send replies.
-  send_sock = socket(PF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
-  if (send_sock < 0) {
-    aplog("Failed to allocate send socket (run as sudo?): %d\n", errno);
-    goto exit;
-  }
-
-  // Create the netlink socket.  This is used to monitor for NIC changes and
-  // get the default gateway's IP address.
+  // Create the netlink socket.  This is used to monitor for NIC/route changes
+  // and get the default gateway's IP address.
   nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
   if (nl < 0) {
     aplog("Failed to get netlink: %d %d\n", nl, errno);
@@ -160,7 +160,7 @@ int main(int argc, char *argv[]) {
   {
     struct sockaddr_nl bind_addr = {
       .nl_family = AF_NETLINK,
-      .nl_groups = RTMGRP_IPV4_IFADDR,
+      .nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_LINK,
     };
     status = bind(nl, (struct sockaddr *) &bind_addr, sizeof bind_addr);
     if (status < 0) {
@@ -189,13 +189,17 @@ int main(int argc, char *argv[]) {
     aplog("Failed to find adapter at startup\n");
     // We won't exit but will wait for suitable adapter to appear.
   } else {
-    SendRouteQuery(&recv_state, nl);
+    if (SendRouteQuery(nl)) {
+      aplog("Failed to send route query\n");
+      if (ScheduleTimer(timer)) {
+	aplog("Failed to schedule timer\n");
+	goto exit;
+      }
+    }
   }
 
   // Update which socket we'll want poll() to monitor for incoming frames,
-  // and init the send buffer.
   poll_array[2].fd = recv_state.recv_sock;
-  UpdateSendBuffer(&(send_frame[0]), &recv_state);
 
   if (debug) {
     aplog("Starting event loop\n");
@@ -216,6 +220,9 @@ int main(int argc, char *argv[]) {
     }
     int ready = poll(poll_array, num_events, -1 /* infinite wait */);
     if (ready < 0) {
+      if (errno == EINTR) {
+	continue;
+      }
       aplog("Failed to poll: %d %d\n", ready, errno);
       goto exit;
     }
@@ -223,52 +230,82 @@ int main(int argc, char *argv[]) {
       aplog("%d events are ready\n", ready);
     }
 
-    // If we received a netlink message.
-    if (poll_array[0].revents & POLLIN) {
+    // Track if we just rearmed the timer, and thus ignore any
+    // recent firing of the timer.
+    int timer_rearmed = 0;
+
+    // If we received a netlink message or error.
+    if (poll_array[0].revents & (POLLHUP | POLLNVAL)) {
+      aplog("Netlink socket closed/invalid: revents=0x%x\n", poll_array[0].revents);
+      goto exit;
+    }
+    if (poll_array[0].revents & (POLLIN | POLLERR)) {
       int can_ignore = 0;
       if (debug) {
 	time_t now = time(NULL);
-        aplog("Reading link event at %ld\n", now);
+        aplog("Reading netlink event at %ld\n", now);
       }
 
+      if (poll_array[0].revents & POLLERR) {
+	int sock_error = 0;
+	socklen_t error_len = sizeof sock_error;
+	getsockopt(nl, SOL_SOCKET, SO_ERROR, &sock_error, &error_len);
+	aplog("Cleared recv socket error: %d\n", sock_error);
+      }
+      
       // Receive a message, and if successful also check to see
       // if we can ignore the message.
+      msg.msg_namelen = sizeof recv_addr;
+      msg.msg_flags = 0;
       ssize_t len = recvmsg(nl, &msg, MSG_DONTWAIT);
       if (len < 0) {
-        aplog("Got error on link event wait: %ld %d\n", len, errno);
+	if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+	  can_ignore = 1;
+	} else {
+	  aplog("Got error on netlink event wait: %ld %d\n", len, errno);
+	}
       } else {
         if (debug) {
-          aplog("Got len %ld for link event\n", len);
+          aplog("Got len %ld for netlink event\n", len);
         }
-	can_ignore = CheckCanIgnore(&recv_state, &buf[0], len);
+	if (recv_addr.nl_pid != 0) {
+	  if (debug) {
+	    aplog("Ignoring non-kernel netlink message from pid %u\n",
+		  recv_addr.nl_pid);
+	  }
+	  can_ignore = 1;
+	} else if (msg.msg_flags & MSG_TRUNC) {
+	  aplog("Netlink message truncated, scheduling refresh\n");
+	  can_ignore = 0;
+	} else {
+	  can_ignore = CheckCanIgnore(&recv_state, &buf[0], len);
+	}
       }
 
       if (can_ignore) {
 	if (debug) {
-	  aplog("Ignoring link event\n");
+	  aplog("Ignoring netlink event\n");
 	}
       } else {
 	// If we can't ignore the message, then schedule a timer
 	// callback that'll check the new NIC configuration. This is
 	// to rate-limit respones for link flaps and also give the
 	// OS time to get updated information from DHCP.
-
-	struct itimerspec delay = {.it_value = {.tv_sec = DELAY_PERIOD}};
-	int result = timerfd_settime(timer, 0, &delay, NULL);
-	if (result < 0) {
-	  aplog("Failed to schedule timer: %d %d\n", result, errno);
+	if (ScheduleTimer(timer)) {
+	  aplog("Failed to schedule timer\n");
 	  goto exit;
-	} else {
-	  if (debug) {
-	    time_t now = time(NULL);
-	    aplog("Scheduled timer at %ld\n", now);
-	  }
 	}
+	timer_rearmed = 1;
       }
     }
 
-    // The timer fired, so check which NIC to use.
-    if (poll_array[1].revents & POLLIN) {
+    // The timer fired, so check which NIC to use (except if we just
+    // rearmed the timer, then wait for the next firing).
+    if (poll_array[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      aplog("Timer fd error: revents=0x%x\n", poll_array[1].revents);
+      goto exit;
+    }
+    if (!timer_rearmed && (poll_array[1].revents & POLLIN)) {
       uint64_t firings = 0;
       if (debug) {
 	time_t now = time(NULL);
@@ -276,6 +313,9 @@ int main(int argc, char *argv[]) {
       }
       ssize_t len = read(timer, &firings, sizeof firings);
       if (len < 0) {
+	if (errno == EAGAIN || errno == EINTR) {
+	  continue;
+	}
         aplog("Failed to read from clock timer: %ld %d\n", len, errno);
         goto exit;
       }
@@ -292,11 +332,35 @@ int main(int argc, char *argv[]) {
 	aplog("Failed to find adapter, not exiting (time is %ld)\n", now);
       } else {
 	// Now that we've got a NIC send a request to get the default gateway.
-	SendRouteQuery(&recv_state, nl);
+	if (SendRouteQuery(nl)) {
+	  aplog("Failed to send route query\n");
+	  if (ScheduleTimer(timer)) {
+	    aplog("Failed to schedule timer\n");
+	    goto exit;
+	  }
+	}
       }
       poll_array[2].fd = recv_state.recv_sock;
-      UpdateSendBuffer(&(send_frame[0]), &recv_state);
       continue; // don't check the socket because it's probably changed
+    }
+
+    if (recv_state.recv_sock >= 0 &&
+	(poll_array[2].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+      int sock_error = 0;
+      socklen_t error_len = sizeof sock_error;
+      if (getsockopt(recv_state.recv_sock, SOL_SOCKET, SO_ERROR,
+		     &sock_error, &error_len) < 0) {
+	sock_error = errno;
+      }
+      aplog("Recv socket error revents=0x%x error=%d, rescheduling adapter scan\n",
+	    poll_array[2].revents, sock_error);
+      FreeRecvState(&recv_state);
+      poll_array[2].fd = -1;
+      if (ScheduleTimer(timer)) {
+	aplog("Failed to schedule timer\n");
+	goto exit;
+      }
+      continue;
     }
 
     // Socket may have been closed just after something received.
@@ -306,6 +370,19 @@ int main(int argc, char *argv[]) {
 
     status = recv(recv_state.recv_sock, recv_frame, sizeof recv_frame, 0);
     if (status < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+	continue;
+      }
+      if (errno == ENETDOWN || errno == ENODEV || errno == ENXIO) {
+	aplog("Interface unavailable on recv (%d). Rescheduling scan\n",
+	      errno);
+	FreeRecvState(&recv_state);
+	poll_array[2].fd = -1;
+	if (ScheduleTimer(timer)) {
+	  goto exit;
+	}
+	continue;
+      }
       aplog("Recv failed: %d %d\n", status, errno);
       break;
     }
@@ -314,7 +391,7 @@ int main(int argc, char *argv[]) {
     }
 
     // If frame isn't ARP then poll for the next frame.
-    if (status < ETH_HLEN + sizeof(ArpHeader)) {
+    if (status < ETH_HLEN + sizeof(Arp)) {
       aplog("Packet too short for ARP: %d\n", status);
       continue;
     }
@@ -331,9 +408,9 @@ int main(int argc, char *argv[]) {
 	    "smac %02x:%02x:%02x:%02x:%02x:%02x sip %u.%u.%u.%u "
 	    "tmac %02x:%02x:%02x:%02x:%02x:%02x tip %u.%u.%u.%u\n",
 	    now,
-	    ntohs(recv_arp->header_type), ntohs(recv_arp->proto_type),
-	    recv_arp->header_len, recv_arp->proto_len,
-	    ntohs(recv_arp->op_code),
+	    ntohs(recv_arp->arp_header.ar_hrd), ntohs(recv_arp->arp_header.ar_pro),
+	    recv_arp->arp_header.ar_hln, recv_arp->arp_header.ar_pln,
+	    ntohs(recv_arp->arp_header.ar_op),
 	    recv_arp->sender_mac[0], recv_arp->sender_mac[1], recv_arp->sender_mac[2],
 	    recv_arp->sender_mac[3], recv_arp->sender_mac[4], recv_arp->sender_mac[5],
 	    recv_arp->sender_ip[0], recv_arp->sender_ip[1],
@@ -345,30 +422,26 @@ int main(int argc, char *argv[]) {
     }
 
     // Verify ARP is for Ethernet and IPv4.
-    if (recv_arp->header_type != htons(ARPHRD_ETHER) || recv_arp->proto_type != htons(ETH_P_IP) ||
-        recv_arp->header_len != MAC_LEN || recv_arp->proto_len != IP_LEN) {
-      aplog("Not an Ethernet ARP: type %u proto %u hlen %u plen %u\n", ntohs(recv_arp->header_type),
-	    ntohs(recv_arp->proto_type), recv_arp->header_len, recv_arp->proto_len);
+    if (recv_arp->arp_header.ar_hrd != htons(ARPHRD_ETHER) || recv_arp->arp_header.ar_pro != htons(ETH_P_IP) ||
+        recv_arp->arp_header.ar_hln != MAC_LEN || recv_arp->arp_header.ar_pln != IP_LEN) {
+      aplog("Not an Ethernet ARP: type %u proto %u hlen %u plen %u\n", ntohs(recv_arp->arp_header.ar_hrd),
+	    ntohs(recv_arp->arp_header.ar_pro), recv_arp->arp_header.ar_hln, recv_arp->arp_header.ar_pln);
       continue;
     }
 
     // Verify this is an ARP request.
-    if (recv_arp->op_code != htons(ARPOP_REQUEST)) {
+    if (recv_arp->arp_header.ar_op != htons(ARPOP_REQUEST)) {
       if (debug) {
-        aplog("Not an arp request: %u\n", ntohs(recv_arp->op_code));
+        aplog("Not an arp request: %u\n", ntohs(recv_arp->arp_header.ar_op));
       }
       continue;
     } 
 
-    // Only process ARPs that come from the default gateway.
-    if (memcmp(recv_state.router, recv_arp->sender_ip, IP_LEN) == 0) {
-      // Populate the router for dest Ethernet MAC and ARP target.
-      memcpy(&(send_frame[0]), recv_arp->sender_mac, MAC_LEN);
-      memcpy(&(send_arp->target_mac), recv_arp->sender_mac, MAC_LEN);
-      memcpy(&(send_arp->target_ip), recv_arp->sender_ip, IP_LEN);
-    } else {
+    // Only process ARPs that come from the known default gateway.
+    if (!recv_state.have_router ||
+	memcmp(recv_state.router, recv_arp->sender_ip, IP_LEN)) {
       if (debug) {
-	aplog("ARP didn't match a router\n");
+        aplog("ARP didn't match a router\n");
       }
       continue;
     }
@@ -386,54 +459,75 @@ int main(int argc, char *argv[]) {
       // We'll only respond if there's been multiple attempts to ARP the
       // target in a limited duration of time.
       ++target_count;
-      time_t now = time(NULL);
-      if (now > target->first_seen + WAIT_PERIOD) {
-	target->first_seen = now;
-	target->seen_count = 1;
-      } else {
+      struct timespec monotonic_now;
+      if (clock_gettime(CLOCK_MONOTONIC, &monotonic_now) < 0) {
+	aplog("clock_gettime(CLOCK_MONOTONIC) failed: %d\n", errno);
+	goto exit;
+      }
+      target->seen[target->next_seen_index] = monotonic_now;
+      target->next_seen_index = (target->next_seen_index + 1) % WAIT_COUNT;
+      if (target->seen_count < WAIT_COUNT) {
 	++target->seen_count;
       }
+      uint32_t in_window = 0;
+      // Rather than scan all the entries we can check if the ring is full
+      // and the oldest entry is within the range.
+      if (target->seen_count == WAIT_COUNT &&
+	  TimespecWithinRange(target->seen[target->next_seen_index],
+			      monotonic_now, WAIT_PERIOD)) {
+	in_window = WAIT_COUNT;
+      } else {
+	for (uint32_t j = 0; j < target->seen_count; ++j) {
+	  if (TimespecWithinRange(target->seen[j], monotonic_now, WAIT_PERIOD)) {
+	    ++in_window;
+	  }
+	}
+      }
 
-      if (target->seen_count < WAIT_COUNT) {
-	aplog("Request for %u.%u.%u.%u only seen %u time(s) in %u seconds so far (time is %ld)\n",
-	      target->ip[0], target->ip[1], target->ip[2], target->ip[3],
-	      target->seen_count, WAIT_PERIOD, now);
-	continue;
+      time_t now = time(NULL);
+      if (in_window < WAIT_COUNT) {
+	 aplog("Request for %u.%u.%u.%u only seen %u time(s) in %u seconds so far (time is %ld)\n",
+              target->ip[0], target->ip[1], target->ip[2], target->ip[3],
+              in_window, WAIT_PERIOD, now);
+        continue;
       }
 
       // Sufficient ARP queries have been seen, so send a reply.
-
       aplog("Request for %u.%u.%u.%u seen %u time(s) in %u seconds so sending reply (time is %ld)\n",
-	    target->ip[0], target->ip[1], target->ip[2], target->ip[3],
-	    target->seen_count, WAIT_PERIOD, now);
+            target->ip[0], target->ip[1], target->ip[2], target->ip[3],
+            in_window, WAIT_PERIOD, now);
+      target->next_seen_index = 0;
+      target->seen_count = 0;
 
-      // Populate the target for ARP sender (Broadcast MAC seem to be required
-      // by Synology NASes for this to work).
-      memset(&(send_arp->sender_mac), 0xFF, sizeof(send_arp->sender_mac));
-      memcpy(&(send_arp->sender_ip), target->ip, sizeof(send_arp->sender_ip));
+      EthernetFrame send_frame;
+      InitSendBuffer(&send_frame, &recv_state, recv_arp, target);
+
       if (debug) {
 	aplog("Sender result: arp type 0x%x proto 0x%x hlen %u plen %u op %u, "
 	      "smac %02x:%02x:%02x:%02x:%02x:%02x sip %u.%u.%u.%u "
 	      "tmac %02x:%02x:%02x:%02x:%02x:%02x tip %u.%u.%u.%u\n",
-	      ntohs(send_arp->header_type), ntohs(send_arp->proto_type),
-	      send_arp->header_len, send_arp->proto_len,
-	      ntohs(send_arp->op_code),
-	      send_arp->sender_mac[0], send_arp->sender_mac[1], send_arp->sender_mac[2],
-	      send_arp->sender_mac[3], send_arp->sender_mac[4], send_arp->sender_mac[5],
-	      send_arp->sender_ip[0], send_arp->sender_ip[1],
-	      send_arp->sender_ip[2], send_arp->sender_ip[3],
-	      send_arp->target_mac[0], send_arp->target_mac[1], send_arp->target_mac[2],
-	      send_arp->target_mac[3], send_arp->target_mac[4], send_arp->target_mac[5],
-	      send_arp->target_ip[0], send_arp->target_ip[1],
-	      send_arp->target_ip[2], send_arp->target_ip[3]);
+	      ntohs(send_frame.arp.arp_header.ar_hrd), ntohs(send_frame.arp.arp_header.ar_pro),
+	      send_frame.arp.arp_header.ar_hln, send_frame.arp.arp_header.ar_pln,
+	      ntohs(send_frame.arp.arp_header.ar_op),
+	      send_frame.arp.sender_mac[0], send_frame.arp.sender_mac[1],
+	      send_frame.arp.sender_mac[2], send_frame.arp.sender_mac[3],
+	      send_frame.arp.sender_mac[4], send_frame.arp.sender_mac[5],
+	      send_frame.arp.sender_ip[0], send_frame.arp.sender_ip[1],
+	      send_frame.arp.sender_ip[2], send_frame.arp.sender_ip[3],
+	      send_frame.arp.target_mac[0], send_frame.arp.target_mac[1],
+	      send_frame.arp.target_mac[2], send_frame.arp.target_mac[3],
+	      send_frame.arp.target_mac[4], send_frame.arp.target_mac[5],
+	      send_frame.arp.target_ip[0], send_frame.arp.target_ip[1],
+	      send_frame.arp.target_ip[2], send_frame.arp.target_ip[3]);
       }
 #if DISABLE_SEND
-      int send_result = MAX(ETH_HLEN + sizeof(ArpHeader), 60);
-      aplog("sendto() DISABLED, so not actually sent");
+      int send_result = MAX(ETH_HLEN + sizeof(Arp), 60);
+      aplog("sendto() DISABLED, so not actually sent\n");
 #else
-      int send_result = sendto(send_sock, &send_frame, MAX(ETH_HLEN + sizeof(ArpHeader), 60),
-			       0, (struct sockaddr *) &(recv_state.device_sockaddr),
-			       sizeof recv_state.device_sockaddr);
+      int send_result = sendto(recv_state.recv_sock, &send_frame,
+			       sizeof send_frame,
+                               0, (struct sockaddr *) &(recv_state.device_sockaddr),
+                               sizeof recv_state.device_sockaddr);
 #endif
       if (send_result <= 0) {
 	aplog("sendto() failed: %d %d\n", send_result, errno);
@@ -446,28 +540,40 @@ int main(int argc, char *argv[]) {
 		"smac %02x:%02x:%02x:%02x:%02x:%02x sip %u.%u.%u.%u "
 		"tmac %02x:%02x:%02x:%02x:%02x:%02x tip %u.%u.%u.%u\n",
 		now,
-		send_frame[0], send_frame[1], send_frame[2],
-		send_frame[3], send_frame[4], send_frame[5],
-		send_frame[6], send_frame[7], send_frame[8],
-		send_frame[9], send_frame[10], send_frame[11],
-		ntohs(*(uint16_t*)&(send_frame[12])),
-		ntohs(send_arp->header_type), ntohs(send_arp->proto_type),
-		send_arp->header_len, send_arp->proto_len,
-		ntohs(send_arp->op_code),
-		send_arp->sender_mac[0], send_arp->sender_mac[1], send_arp->sender_mac[2],
-		send_arp->sender_mac[3], send_arp->sender_mac[4], send_arp->sender_mac[5],
-		send_arp->sender_ip[0], send_arp->sender_ip[1],
-		send_arp->sender_ip[2], send_arp->sender_ip[3],
-		send_arp->target_mac[0], send_arp->target_mac[1], send_arp->target_mac[2],
-		send_arp->target_mac[3], send_arp->target_mac[4], send_arp->target_mac[5],
-		send_arp->target_ip[0], send_arp->target_ip[1],
-		send_arp->target_ip[2], send_arp->target_ip[3]);
+		send_frame.ethernet_header.h_dest[0],
+		send_frame.ethernet_header.h_dest[1],
+		send_frame.ethernet_header.h_dest[2],
+		send_frame.ethernet_header.h_dest[3],
+		send_frame.ethernet_header.h_dest[4],
+		send_frame.ethernet_header.h_dest[5],
+		send_frame.ethernet_header.h_source[0],
+		send_frame.ethernet_header.h_source[1],
+		send_frame.ethernet_header.h_source[2],
+		send_frame.ethernet_header.h_source[3],
+		send_frame.ethernet_header.h_source[4],
+		send_frame.ethernet_header.h_source[5],
+		ntohs(send_frame.ethernet_header.h_proto),
+		ntohs(send_frame.arp.arp_header.ar_hrd),
+		ntohs(send_frame.arp.arp_header.ar_pro),
+		send_frame.arp.arp_header.ar_hln,
+		send_frame.arp.arp_header.ar_pln,
+		ntohs(send_frame.arp.arp_header.ar_op),
+		send_frame.arp.sender_mac[0], send_frame.arp.sender_mac[1],
+		send_frame.arp.sender_mac[2], send_frame.arp.sender_mac[3],
+		send_frame.arp.sender_mac[4], send_frame.arp.sender_mac[5],
+		send_frame.arp.sender_ip[0], send_frame.arp.sender_ip[1],
+		send_frame.arp.sender_ip[2], send_frame.arp.sender_ip[3],
+		send_frame.arp.target_mac[0], send_frame.arp.target_mac[1],
+		send_frame.arp.target_mac[2], send_frame.arp.target_mac[3],
+		send_frame.arp.target_mac[4], send_frame.arp.target_mac[5],
+		send_frame.arp.target_ip[0], send_frame.arp.target_ip[1],
+		send_frame.arp.target_ip[2], send_frame.arp.target_ip[3]);
 	} else {
 	  aplog("Successfully sent arp reply for %u.%u.%u.%u to %u.%u.%u.%u at %ld\n",
-		send_arp->sender_ip[0], send_arp->sender_ip[1],
-		send_arp->sender_ip[2], send_arp->sender_ip[3],
-		send_arp->target_ip[0], send_arp->target_ip[1],
-		send_arp->target_ip[2], send_arp->target_ip[3],
+		send_frame.arp.sender_ip[0], send_frame.arp.sender_ip[1],
+                send_frame.arp.sender_ip[2], send_frame.arp.sender_ip[3],
+		send_frame.arp.target_ip[0], send_frame.arp.target_ip[1],
+                send_frame.arp.target_ip[2], send_frame.arp.target_ip[3],
 		now);
 	}
       }
@@ -491,63 +597,57 @@ exit:
   }
   
   FreeRecvState(&recv_state);
-  if (send_sock >= 0) {
-    close(send_sock);
-  }
   if (nl >= 0) {
     close(nl);
   }
   if (timer >= 0) {
     close(timer);
   }
+  return exit_code;
+}
+
+// Inits the send buffer with a ARP frame
+void InitSendBuffer(EthernetFrame *send_frame, RecvState *state, Arp *recv_arp, IpTarget *target) {
+  // Ethernet header
+  memcpy(&(send_frame->ethernet_header.h_dest), recv_arp->sender_mac, sizeof recv_arp->sender_mac);
+  memcpy(&(send_frame->ethernet_header.h_source), &(state->local_mac), sizeof state->local_mac);
+  send_frame->ethernet_header.h_proto = htons(ETH_P_ARP);
+  // ARP header
+  send_frame->arp.arp_header.ar_hrd = htons(ARPHRD_ETHER);
+  send_frame->arp.arp_header.ar_pro = htons(ETH_P_IP);
+  send_frame->arp.arp_header.ar_hln = MAC_LEN;
+  send_frame->arp.arp_header.ar_pln = IP_LEN;
+  send_frame->arp.arp_header.ar_op = htons(ARPOP_REPLY);
+  memset(&(send_frame->arp.sender_mac), 0xFF, sizeof send_frame->arp.sender_mac);
+  memcpy(&(send_frame->arp.sender_ip), target->ip, sizeof send_frame->arp.sender_ip);
+  memcpy(&(send_frame->arp.target_mac), recv_arp->sender_mac, sizeof send_frame->arp.target_mac);
+  memcpy(&(send_frame->arp.target_ip), recv_arp->sender_ip, sizeof send_frame->arp.target_ip);
+  // Padding
+  memset(&(send_frame->padding[0]), 0, sizeof send_frame->padding);
+}
+
+int ScheduleTimer(int timer) {
+  struct itimerspec delay = {.it_value = {.tv_sec = DELAY_PERIOD}};
+  int result = timerfd_settime(timer, 0, &delay, NULL);
+  if (result < 0) {
+    aplog("Failed to schedule timer: %d %d\n", result, errno);
+    return 1;
+  }
+  if (debug) {
+    time_t now = time(NULL);
+    aplog("Scheduled timer at %ld\n", now);
+  }
   return 0;
 }
 
-// Updates the template send buffer with the current receive state.
-void UpdateSendBuffer(char *send_frame, RecvState *state) {
-  uint16_t *send_proto = (uint16_t *)&(send_frame[MAC_LEN+MAC_LEN]);
-  ArpHeader *send_arp = (ArpHeader *)&(send_frame[ETH_HLEN]);
-
-  memset(send_frame, 0, ETH_MAXPACKET);
-
-  // Ethernet header
-  // send_frame[0] will be populated later
-  if (RecvStateIsValid(state)) {
-    memcpy(&(send_frame[MAC_LEN]), &(state->local_mac), sizeof state->local_mac);
-  } else {
-    memset(&(send_frame[MAC_LEN]), 0, sizeof state->local_mac);
+int TimespecWithinRange(struct timespec older, struct timespec newer, time_t max_sec) {
+  time_t delta_sec = newer.tv_sec - older.tv_sec;
+  long delta_nsec = newer.tv_nsec - older.tv_nsec;
+  if (delta_nsec < 0) {
+    --delta_sec;
+    delta_nsec += 1000000000L;
   }
-  *send_proto = htons(ETH_P_ARP);
-  // ARP header
-  send_arp->header_type = htons(ARPHRD_ETHER);
-  send_arp->proto_type = htons(ETH_P_IP);
-  send_arp->header_len = MAC_LEN;
-  send_arp->proto_len = IP_LEN;
-  send_arp->op_code = htons(ARPOP_REPLY);
-  if (RecvStateIsValid(state)) {
-    memcpy(&(send_arp->sender_mac), &(state->local_mac), sizeof state->local_mac);
-    memcpy(&(send_arp->sender_ip), &(state->local_ip.sin_addr), sizeof send_arp->sender_ip);
-  } else {
-    memset(&(send_arp->sender_mac), 0, sizeof state->local_mac);
-    memset(&(send_arp->sender_ip), 0, sizeof send_arp->sender_ip);
-  }
-  // target_mac and target_ip will be populated later.
-  if (debug) {
-    aplog("Sender template: type 0x%x proto 0x%x hlen %u plen %u op %u, "
-	  "smac %02x:%02x:%02x:%02x:%02x:%02x sip %u.%u.%u.%u "
-	  "tmac %02x:%02x:%02x:%02x:%02x:%02x tip %u.%u.%u.%u\n",
-	  ntohs(send_arp->header_type), ntohs(send_arp->proto_type),
-	  send_arp->header_len, send_arp->proto_len,
-	  ntohs(send_arp->op_code),
-	  send_arp->sender_mac[0], send_arp->sender_mac[1], send_arp->sender_mac[2],
-	  send_arp->sender_mac[3], send_arp->sender_mac[4], send_arp->sender_mac[5],
-	  send_arp->sender_ip[0], send_arp->sender_ip[1],
-	  send_arp->sender_ip[2], send_arp->sender_ip[3],
-	  send_arp->target_mac[0], send_arp->target_mac[1], send_arp->target_mac[2],
-	  send_arp->target_mac[3], send_arp->target_mac[4], send_arp->target_mac[5],
-	  send_arp->target_ip[0], send_arp->target_ip[1],
-	  send_arp->target_ip[2], send_arp->target_ip[3]);
-  }
+  return delta_sec < max_sec || (delta_sec == max_sec && delta_nsec == 0);
 }
 
 void aplog(const char *restrict format, ...) {
